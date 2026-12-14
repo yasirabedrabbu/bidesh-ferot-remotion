@@ -1,0 +1,6 @@
+node_modules
+out
+.remotion
+src/generated/*.lipsync.json
+tools
+public/sfx/*.wav

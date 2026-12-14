@@ -1,0 +1,148 @@
+name: Render long video + reels
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: Frames per long-video chunk (60 fps → 1500 = 25 s)
+        default: '1500'
+      render_reels:
+        description: Also render the 4 reels
+        type: boolean
+        default: true
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  # 1 ── SFX, timeline (SRT + script + WAV lengths) and Rhubarb phonetic lip-sync
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.chunks.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '${{ env.NODE_VERSION }}'}
+      - name: Synthesize sound effects
+        run: node scripts/make-sfx.mjs
+      - name: Build timeline (speakers, cues, durations)
+        run: node scripts/build-timeline.mjs
+      - name: Rhubarb lip-sync (phonetic mode)
+        run: bash scripts/run-rhubarb.sh
+      - name: Chunk matrix
+        id: chunks
+        run: node scripts/chunk-matrix.mjs
+        env:
+          CHUNK_FRAMES: ${{ inputs.chunk_frames }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          path: |
+            src/generated
+            public/sfx
+          retention-days: 3
+
+  # 2 ── long video: parallel video-only chunks
+  long-chunks:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '${{ env.NODE_VERSION }}'}
+      - uses: actions/download-artifact@v4
+        with: {name: prep, path: .}
+      - name: Install system libs + deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm-dev libxkbcommon-dev libxrandr2 libxfixes3 libxcomposite1 libxdamage1 libcups2 fonts-noto-core || true
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (video only)
+        run: |
+          mkdir -p out/chunks
+          npx remotion render src/index.ts LongVideo out/chunks/chunk_${{ matrix.idx }}.mp4 \
+            --frames=${{ matrix.start }}-${{ matrix.end }} --muted \
+            --codec=h264 --crf=18 --pixel-format=yuv420p --concurrency=4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.idx }}
+          path: out/chunks/chunk_${{ matrix.idx }}.mp4
+          retention-days: 2
+
+  # 3 ── long video: ONE continuous audio track (voice + SFX + ambience)
+  long-audio:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '${{ env.NODE_VERSION }}'}
+      - uses: actions/download-artifact@v4
+        with: {name: prep, path: .}
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm-dev libxkbcommon-dev libxrandr2 libxfixes3 libxcomposite1 libxdamage1 libcups2 fonts-noto-core || true
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+      - name: Render audio only
+        run: npx remotion render src/index.ts LongVideo out/long_audio.wav --codec=wav
+      - uses: actions/upload-artifact@v4
+        with: {name: long-audio, path: out/long_audio.wav, retention-days: 2}
+
+  # 4 ── join chunks with ffmpeg (stream copy) + mux audio
+  long-join:
+    needs: [long-chunks, long-audio]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'chunk-*', path: out/chunks, merge-multiple: true}
+      - uses: actions/download-artifact@v4
+        with: {name: long-audio, path: out}
+      - name: ffmpeg join
+        run: |
+          sudo apt-get install -y ffmpeg >/dev/null
+          bash scripts/join-long.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LongVideo-1920x1080-60fps
+          path: out/LongVideo.mp4
+
+  # 5 ── reels (full render with audio, one job each)
+  reels:
+    if: ${{ inputs.render_reels }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        reel: [Reel1, Reel2, Reel3, Reel4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '${{ env.NODE_VERSION }}'}
+      - uses: actions/download-artifact@v4
+        with: {name: prep, path: .}
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm-dev libxkbcommon-dev libxrandr2 libxfixes3 libxcomposite1 libxdamage1 libcups2 fonts-noto-core || true
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+      - name: Render ${{ matrix.reel }}
+        run: npx remotion render src/index.ts ${{ matrix.reel }} out/${{ matrix.reel }}.mp4 --codec=h264 --crf=18 --pixel-format=yuv420p --audio-codec=aac --concurrency=4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.reel }}-1080x1920-60fps
+          path: out/${{ matrix.reel }}.mp4
